@@ -24,6 +24,7 @@ import merge from "lodash.merge";
 import all from 'it-all';
 import map from 'it-map';
 import filter from 'it-filter';
+import { getShareLayout, getFileDir } from './path.js';
 
 const ShareType = '1'
 const PersonType = '2'
@@ -52,9 +53,21 @@ gopeed.events.onResolve(async (ctx) => {
       const { stoken, title } = await client.shareApi.token(code, pwd)
       gopeed.logger.debug(`[${type}] 获取分享stoken成功`);
 
-      const filesIter = resolveWithShare(ctx, client, pdir_fid, { stoken, code }, getResolveOption())
-      const files = await all(map(filter(filesIter, isFile), (file) => toGopeedFile(file, type, { stoken, code, pwd })))
-      ctx.res = { name: title || '分享文件', range: true, files: files };
+      // Gopeed 会把 res.name 作为根目录。分享根目录只有一个与标题同名的文件夹时，
+      // 该文件夹就是根目录本身，file.path 不再重复包含这一层。
+      let layout = getShareLayout(title)
+      let firstPage
+      if (pdir_fid === '0') {
+        firstPage = await client.shareApi.detail(code, stoken, { pdir_fid, _size: 1000, _page: 1 })
+        const rootEntries = firstPage?.list ?? []
+        // _total 是根目录条目总数；只有完整的第一页才能判断是否只有一个顶层条目。
+        const isComplete = firstPage?._total == null || firstPage._total <= rootEntries.length
+        layout = getShareLayout(title, rootEntries, isComplete)
+      }
+
+      const filesIter = resolveWithShare(ctx, client, pdir_fid, { stoken, code }, getResolveOption(), firstPage)
+      const files = await all(map(filter(filesIter, isFile), (file) => toGopeedFile(file, type, { stoken, code, pwd }, layout.stripTopDir)))
+      ctx.res = { name: layout.name, range: true, files: files };
       gopeed.logger.debug(`[${type}] 分享链接解析成功，共找到 ${files.length} 个文件`);
       return
     }
@@ -205,13 +218,13 @@ const checkLinkExpire = async (url, headers = {}) => {
  * @param {{ stoken:string, code:string, pwd:string }|undefined} shareLabels
  * @return { FileInfo }
  */
-export const toGopeedFile = (file, type, shareLabels) => {
+export const toGopeedFile = (file, type, shareLabels, stripTopDir = false) => {
   /** @type {IShareFile&IFile} */
   const { file_name, path, size, fid, share_fid_token } = file
   return {
     range: true,
     name: file_name,
-    path: path.split('/').slice(1, -1).join('/'),
+    path: getFileDir(path, stripTopDir),
     size,
     req: {
       url: `http://${type}/${fid}`, // 占位
@@ -274,11 +287,20 @@ export const resolveWithPerson = async function* (ctx, client, pdir_fid, options
  * @param {number} options.deep 解析目录深度
  * @param {number} options.maxcount 最大数量
  */
-export const resolveWithShare = async function* (ctx, client, pdir_fid, { stoken, code }, options) {
+export const resolveWithShare = async function* (ctx, client, pdir_fid, { stoken, code }, options, firstPage) {
   gopeed.logger.debug(`开始遍历分享目录, pdir_fid: ${pdir_fid}`);
   const _size = 1000
+  let pendingPage = firstPage
   /** @param {IQueryShareParam} param */
-  const detail = (param) => client.shareApi.detail(code, stoken, param)
+  const detail = async (param) => {
+    // 复用解析前读取的根目录第一页，避免重复请求。
+    if (pendingPage != null && param.pdir_fid === pdir_fid && param._page === 1) {
+      const page = pendingPage
+      pendingPage = undefined
+      return page
+    }
+    return client.shareApi.detail(code, stoken, param)
+  }
   const listWalk = createWalkIter(createListIter(detail, {
     pageField: '_page',
     hasMore: (result) => result._count > 0
@@ -356,4 +378,3 @@ String.prototype.hashCode = function () {
   }
   return hash;
 };
-

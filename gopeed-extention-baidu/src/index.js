@@ -27,6 +27,7 @@ import merge from 'lodash.merge';
 import { createWalkIter, createListIter, ObjectUtil } from "@netdisk-sdk/utils";
 import { createAuthClient, BaiduClient, createOAuth2Fetch, decryptMd5, parseShareParam, isRootPath, getFileTime, decodeSceKey, ApiError, replaceUrl } from '@netdisk-sdk/baidu-sdk';
 import { DuParser, parseQueryLink } from './duParser.js';
+import { getShareLayout, getFileDir } from './path.js';
 
 const defaultHeader = { 'user-agent': 'netdisk' }
 
@@ -44,7 +45,9 @@ gopeed.events.onResolve(async (ctx) => {
       const title = name || '全部文件'
 
       const filesIter = resolveWithPerson(ctx, path, getResolveOption())
-      const files = await all(map(filter(filesIter, isFile), (file) => toGopeedFile(file, title)))
+      // 个人网盘的 file.path 是完整的网盘绝对路径，dlink 解析仍需要它；
+      // 写入任务目录时则相对于当前选择的目录，避免重复套一层同名目录。
+      const files = await all(map(filter(filesIter, isFile), (file) => toGopeedFile(file, { fileRootPath: path })))
       ctx.res = {
         name: title,
         range: true,
@@ -70,16 +73,20 @@ gopeed.events.onResolve(async (ctx) => {
           return PathUtil.join('/', PathUtil.relative(rootPath, fullPath))
         } else return '/'
       })()
-      const { rootPath, name, shareTransfer } = await getShareRootPath(shareInfo)
+      const { rootPath, name, shareTransfer, rootEntries, hasMore } = await getShareRootPath(shareInfo)
       const fullPath = isRootPath(path) ? '/' : PathUtil.join('/', rootPath, path)
       gopeed.logger.debug(`Target path in share: ${fullPath}`);
-      const title = name || '分享文件'
+      const layout = getShareLayout(name, rootPath, rootEntries, hasMore)
 
       const filesIter = resolveWithShare(ctx, shareInfo, fullPath, getResolveOption())
-      const files = await all(map(filter(filesIter, isFile), (file) => toGopeedFile(file, title, rootPath, { ...shareInfo, ...shareTransfer })))
+      const files = await all(map(filter(filesIter, isFile), (file) => toGopeedFile(file, {
+        labelRootPath: rootPath,
+        fileRootPath: layout.fileRootPath,
+        shareExtend: { ...shareInfo, ...shareTransfer }
+      })))
 
       ctx.res = {
-        name: title,
+        name: layout.name,
         range: true,
         files
       }
@@ -154,20 +161,23 @@ gopeed.events.onError(async (ctx) => {
 /**
  * 转换为资源文件类型
  * @param {IFile} file
- * @param {string|undefined} rootPath
- * @param {Pick<IShareFileLabels,'shareParam'|'shareTransfer'>|undefined} shareExtend
+ * @param {object} [options]
+ * @param {string} [options.labelRootPath] 计算 labels.path（网盘绝对路径）的根路径
+ * @param {string} [options.fileRootPath] 计算 Gopeed 相对目录的根路径
+ * @param {Pick<IShareFileLabels,'shareParam'|'shareTransfer'>} [options.shareExtend]
  * @returns { FileInfo }
  */
-const toGopeedFile = (file, defaultPath = '已解析文件', rootPath = '', shareExtend) => {
+const toGopeedFile = (file, { labelRootPath = '', fileRootPath = labelRootPath, shareExtend } = {}) => {
   const md5 = decryptMd5(file.md5)
   const size = parseInt(file.size)
   const name = file.server_filename
-  const path = PathUtil.join('/', PathUtil.relative(rootPath, file.path))
-  const dir = PathUtil.relative('/', PathUtil.dirname(path))
+  // 原始 file.path 是分享/个人网盘内的绝对路径，labels.path 继续保留该绝对路径。
+  const path = PathUtil.join('/', PathUtil.relative(labelRootPath, file.path))
+  const dir = getFileDir(file.path, fileRootPath)
   const { ctime, mtime } = getFileTime(file)
   return {
     name: name,
-    path: dir || defaultPath,
+    path: dir,
     size: size,
     req: {
       extra: { header: {} },
@@ -321,13 +331,13 @@ const checkLinkExpire = async (url) => {
 const getShareRootPath = async (shareParam) => {
   gopeed.logger.debug(`Fetching share root path info...`);
   const client = await createClient()
-  const { list, title, seckey, uk, shareid } = await client.fsShareApi.wxlist({ ...shareParam, dir: '/', num: 0 })
+  const { list = [], has_more: hasMore = false, title, seckey, uk, shareid } = await client.fsShareApi.wxlist({ ...shareParam, dir: '/', num: 0 })
   const name = PathUtil.basename(title)
   const rootPath = PathUtil.dirname(title)
   /** @type {ITransferShareParam} */
   const shareTransfer = { shareid, from: uk, sekey: decodeSceKey(seckey) }
   gopeed.logger.debug(`Share root path info obtained: name=${name}, rootPath=${rootPath}`);
-  return { rootPath, name, shareTransfer }
+  return { rootPath, name, shareTransfer, rootEntries: list, hasMore }
 }
 
 /**

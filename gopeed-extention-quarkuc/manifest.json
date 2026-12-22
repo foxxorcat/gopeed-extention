@@ -5,7 +5,7 @@
   "title": "夸克和UC网盘分享下载",
   "description": "支持夸克和UC网盘分享下载(自动删除转存)",
   "icon": "icon.png",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "homepage": "https://github.com/foxxorcat/gopeed-extention",
   "repository": {
     "url": "https://github.com/foxxorcat/gopeed-extention",
